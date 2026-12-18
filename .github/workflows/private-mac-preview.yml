@@ -3,6 +3,13 @@ name: Build private Mac preview
 on:
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: Standard Apple Silicon runner for the private build
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
       unlock_public_key:
         description: Base64-encoded RSA public key PEM. Supply only the public key.
         required: true
@@ -14,7 +21,7 @@ permissions:
 jobs:
   build:
     if: github.repository == 'Wasted70/Vidrick-AI-Transcriber-Mac' && github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
