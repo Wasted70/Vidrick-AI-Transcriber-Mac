@@ -52,6 +52,8 @@ jobs:
           PY
       - name: Build and check Vidrick.app
         run: python -E -B packaging/build_macos.py
+      - name: Test the packaged speaker engine with synthetic audio
+        run: python -E -B packaging/check_speakers.py
       - name: Encrypt and check the disk image
         id: image
         shell: bash
