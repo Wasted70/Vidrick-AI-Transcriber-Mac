@@ -47,6 +47,10 @@ def _check_bundle() -> None:
 
 def main() -> int:
     """Open the Mac UI directly when launched by Finder."""
+    if sys.argv[1:2] == ["--speaker-worker"]:
+        # Reuse the packaged interpreter without creating another Tk window.
+        from .speaker_worker import main as speaker_main
+        return speaker_main(sys.argv[2:])
     if sys.argv[1:] == ["--bundle-check"]:
         # The builder uses exit status and stderr rather than a modal dialog.
         try:

@@ -1,5 +1,6 @@
 """Tk coordinator for a single local job; all engine work stays off the UI thread."""
 
+from .diarization import speakers_installed
 from .preview_model import COLORS as C, display_filename
 from .transcription import JobSpec, TranscriptionError
 from .transcription_job import JobManager
@@ -9,6 +10,7 @@ from .history_store import HistoryError
 
 LANGUAGES = {"Auto-detect": "auto", "English": "en", "Spanish": "es", "French": "fr",
              "German": "de", "Portuguese": "pt", "Italian": "it", "Japanese": "ja"}
+SPEAKER_COUNTS = {"Automatic": None, "2": 2, "3": 3, "4": 4, "5": 5}
 
 
 class TranscriptionPanel:
@@ -32,6 +34,8 @@ class TranscriptionPanel:
         self.language = self.tk.StringVar(value="Auto-detect")
         self.task = self.tk.StringVar(value="Transcribe")
         self.timestamps = self.tk.BooleanVar(value=True)
+        self.diarize = self.tk.BooleanVar(value=False)
+        self.speaker_count = self.tk.StringVar(value="Automatic")
         self.readiness = self.tk.StringVar(value="")
         self.status = self.tk.StringVar(value="Ready when you are")
         self.detail = self.tk.StringVar(value="One selected recording at a time. Results open in the Editor.")
@@ -44,23 +48,37 @@ class TranscriptionPanel:
         return self.ui._file_dialog_open or bool(editor and editor.busy)
 
     def build_settings(self, form):
-        row = 0
-        for title, variable, values in (("Language", self.language, tuple(LANGUAGES)),
-                                        ("Task", self.task, ("Transcribe", "Translate to English"))):
-            self.ui.label(form, title, size=10).grid(row=row, column=0, sticky="w", pady=(0, 5))
-            control = self.ttk.Combobox(form, textvariable=variable, values=values,
-                                        state="readonly", width=18, style="Preview.TCombobox")
-            control.grid(row=row+1, column=0, sticky="ew", pady=(0, 12))
+        fields = self.tk.Frame(form, bg=C["card"])
+        fields.grid(row=0, column=0, sticky="ew")
+        fields.columnconfigure(1, weight=1)
+        for row, (title, variable, values) in enumerate((
+                ("Language", self.language, tuple(LANGUAGES)),
+                ("Task", self.task, ("Transcribe", "Translate to English")))):
+            self.ui.label(fields, title, size=10).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=(0, 8))
+            control = self.ttk.Combobox(fields, textvariable=variable, values=values,
+                                        state="readonly", width=12, style="Preview.TCombobox")
+            control.grid(row=row, column=1, sticky="ew", pady=(0, 8))
             self.controls.append((control, "readonly"))
-            row += 2
-        control = self.ttk.Checkbutton(form, text="Include timestamps", variable=self.timestamps,
+        control = self.ttk.Checkbutton(fields, text="Include timestamps", variable=self.timestamps,
                                        style="Preview.TCheckbutton")
-        control.grid(row=row, column=0, sticky="w", pady=(0, 8))
+        control.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 4))
         self.controls.append((control, "normal"))
+        self.speaker_control = self.ttk.Checkbutton(
+            fields, text="Label speakers", variable=self.diarize,
+            command=self.update_controls, style="Preview.TCheckbutton")
+        self.speaker_control.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.controls.append((self.speaker_control, "normal"))
+        self.ui.label(fields, "Count", size=10).grid(row=4, column=0, sticky="w", padx=(18, 6))
+        self.speaker_count_control = self.ttk.Combobox(
+            fields, textvariable=self.speaker_count, values=tuple(SPEAKER_COUNTS),
+            state="disabled", width=12, style="Preview.TCombobox")
+        self.speaker_count_control.grid(row=4, column=1, sticky="ew")
+        self.controls.append((self.speaker_count_control, "readonly"))
+        self.ui.note(form, "Automatic counts speakers locally.",
+                     size=9).grid(row=1, column=0, sticky="ew", pady=(5, 8))
         self.ui.note(form, "Finished results are kept in History. Save an edited copy from the Editor.",
-                     size=9).grid(row=row+1, column=0, sticky="ew", pady=(0, 8))
-        row += 2
-        self.setup.build_summary(form, row)
+                     size=9).grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        self.setup.build_summary(form, 3)
 
     def build_start(self, parent):
         self.start_button = self.ui.button(parent, "Transcribe selected file", self.start, primary=True)
@@ -107,30 +125,33 @@ class TranscriptionPanel:
         finally:
             self.ui._file_dialog_open = False
 
+    def _start_blocker(self, count):
+        """Check the same prerequisites for the button and a direct start."""
+        if self.ui.windows_preview:
+            return "Windows UI preview · transcription requires an Apple Silicon Mac."
+        if self.running:
+            return "This recording is running. You can keep using the Editor."
+        if self.setup.running:
+            return "Finish or cancel setup before starting transcription."
+        if self.pending is not None:
+            return "Open or discard the finished result before starting another."
+        if count != 1:
+            return "Select one recording to transcribe."
+        if self.diarize.get() and not speakers_installed():
+            return "Speaker labels need macOS 14+.\nEngine & Models → Set Up on This Mac."
+        if not self.engine.get() or not self.model.get():
+            return "Open Engine & Models to prepare this Mac."
+        return ""
+
     def update_controls(self):
         if not hasattr(self, "start_button"):
             return
-        count = len(self.ui._selected_file_indices())
-        if self.ui.windows_preview:
-            reason = "Windows UI preview · transcription requires an Apple Silicon Mac."
-        elif self.running:
-            reason = "This recording is running. You can keep using the Editor."
-        elif self.setup.running:
-            reason = "Finish or cancel setup before starting transcription."
-        elif self.pending is not None:
-            reason = "Open or discard the finished result before starting another."
-        elif count != 1:
-            reason = "Select one recording to transcribe."
-        elif not self.engine.get() or not self.model.get():
-            reason = "Open Engine & Models to prepare this Mac."
-        else:
-            reason = "Ready · processes only the selected recording."
-        ready = (not self.ui.windows_preview and not self.running and not self.setup.running and self.pending is None
-                 and count == 1 and bool(self.engine.get()) and bool(self.model.get()))
-        self.start_button.configure(state="normal" if ready else "disabled")
-        self.readiness.set(reason)
+        reason = self._start_blocker(len(self.ui._selected_file_indices()))
+        self.start_button.configure(state="disabled" if reason else "normal")
+        self.readiness.set(reason or "Ready · processes only the selected recording.")
         for control, normal in self.controls:
-            control.configure(state="disabled" if self.running or self.setup.running else normal)
+            inactive = control is self.speaker_count_control and not self.diarize.get()
+            control.configure(state="disabled" if self.running or self.setup.running or inactive else normal)
         self.setup.refresh_controls()
         if not hasattr(self, "cancel_button"):
             return
@@ -152,16 +173,18 @@ class TranscriptionPanel:
             self.details_button.pack(fill="x", pady=2)
 
     def start(self):
-        if self.ui.windows_preview or self.running or self.setup.running or self.pending is not None or self.blocked:
+        if self.blocked:
             return False
         selected = self.ui._selected_file_indices()
-        if len(selected) != 1 or not self.engine.get() or not self.model.get():
+        if self._start_blocker(len(selected)):
             self.update_controls()
             return False
         path = self.ui.state.files[selected[0]]
+        diarize = self.diarize.get()
         spec = JobSpec(recording=path, engine=self.engine.get(), model=self.model.get(),
                        converter=self.converter.get(), language=LANGUAGES[self.language.get()],
-                       translate=self.task.get() == "Translate to English", timestamps=self.timestamps.get())
+                       translate=self.task.get() == "Translate to English", timestamps=self.timestamps.get(),
+                       diarize=diarize, speaker_count=SPEAKER_COUNTS[self.speaker_count.get()] if diarize else None)
         try:
             if not self.manager.start(spec):
                 return False

@@ -23,6 +23,15 @@ The app includes Python and Tk. You can do the install and the tests from Finder
 - [ ] Quit Vidrick and reopen it from **Applications**. Check that the model is still selected and that you can open the original result from **History**.
 - [ ] Start another transcription and click **Cancel** while it’s running. Check that it stops and the app stays responsive.
 
+## Try speaker labels if your build includes them
+
+This optional check needs macOS 14 or later. Use a sample with two people who take turns, including one person who speaks again after the other.
+
+1. Under **Transcribe → Engine & Models… → Easy setup**, check **Label speakers** and click **Set Up on This Mac**. The first speaker setup adds about 78 MB.
+2. Return to **Transcribe**, keep **Label speakers** checked, and leave **Count** on **Automatic**. Transcribe the sample.
+3. Check that **Speaker 1** and **Speaker 2** keep their numbers when they speak again. If the count is off, try the same recording with **Count** set to **2**.
+4. Edit a label in **Editor** and export subtitles. Check that the new label appears in the subtitles and the original remains in **History**.
+
 ## Send me your results
 
 Include your Mac chip and macOS version from **Apple menu → About This Mac**, what worked, and the step where you got stuck. If Vidrick shows **Details…**, send the error text there. A screenshot with private information cropped out is helpful too.

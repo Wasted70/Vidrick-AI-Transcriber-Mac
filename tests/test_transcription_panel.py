@@ -137,6 +137,8 @@ class TranscriptionPanelTkTests(unittest.TestCase):
         self.assertEqual(spec.language, "ja")
         self.assertTrue(spec.translate)
         self.assertFalse(spec.timestamps)
+        self.assertFalse(spec.diarize)
+        self.assertIsNone(spec.speaker_count)
         self.assertEqual(spec.converter, str(self.folder / "synthetic-ffmpeg"))
         self.ui.file_list.selection_set(("0",))
         self.panel.language.set("English")
@@ -149,14 +151,89 @@ class TranscriptionPanelTkTests(unittest.TestCase):
         self.assertFalse(self.panel.start())
         self.assertEqual(len(self.manager.specs), 1)
 
-    def test_windows_guard_blocks_button_and_direct_callback_with_complete_setup(self):
+    @patch("vidrick_mac.transcription_panel.speakers_installed", return_value=True)
+    def test_missing_speaker_setup_blocks_start_but_plain_transcription_still_works(self, installed):
+        self.panel.speaker_control.invoke()
+        self.panel.speaker_count.set("5")
+        self.assertEqual(str(self.panel.start_button.cget("state")), "normal")
+        installed.return_value = False  # The speaker files disappeared since the last UI check.
+        self.assertFalse(self.panel.start())
+        self.assertEqual(self.manager.specs, [])
+        self.assertEqual(str(self.panel.start_button.cget("state")), "disabled")
+        self.assertIn("Engine & Models", self.panel.readiness.get())
+        self.panel.speaker_control.invoke()
+        self.assertTrue(self.panel.speaker_count_control.instate(["disabled"]))
+        self.assertTrue(self.panel.start())
+        self.assertFalse(self.manager.specs[-1].diarize)
+        self.assertIsNone(self.manager.specs[-1].speaker_count)
+
+    @patch("vidrick_mac.transcription_panel.speakers_installed", return_value=False)
+    def test_transcription_settings_fit_small_window_with_long_task_and_setup_hint(self, installed):
+        self.panel.task.set("Translate to English")
+        self.panel.speaker_control.invoke()
+        self.root.update_idletasks()
+        canvas = self.ui.settings_canvas
+        for control, mode in self.panel.controls:
+            with self.subTest(control=str(control)):
+                self.assertGreaterEqual(control.winfo_rootx(), canvas.winfo_rootx())
+                self.assertLessEqual(control.winfo_rootx() + control.winfo_width(),
+                                     canvas.winfo_rootx() + canvas.winfo_width())
+                if mode == "readonly":
+                    self.assertEqual(control.xview(), (0, 1), control.get())
+
+    @patch("vidrick_mac.transcription_panel.speakers_installed", return_value=True)
+    def test_speaker_count_choices_are_frozen_during_each_job_and_unlock_after_cancel(self, installed):
+        control = self.panel.speaker_count_control
+        self.assertTrue(control.instate(["disabled"]))
+        self.assertEqual(self.panel.speaker_count.get(), "Automatic")
+        self.assertEqual(tuple(control.cget("values")), ("Automatic", "2", "3", "4", "5"))
+        self.panel.speaker_control.invoke()
+        for count in (2, 3, 4, 5):
+            with self.subTest(count=count):
+                self.assertEqual(str(control.cget("state")), "readonly")
+                control.set(str(count))
+                self.assertTrue(self.panel.start())
+                self.assertTrue(control.instate(["disabled"]))
+                self.panel.speaker_count.set("Automatic")
+                self.assertEqual(self.manager.specs[-1].speaker_count, count)
+                self.panel.cancel()
+                self.assertTrue(control.instate(["disabled"]))
+                self.manager.emit("cancelled")
+                self.poll()
+                self.assertEqual(str(control.cget("state")), "readonly")
+
+    @patch("vidrick_mac.transcription_panel.speakers_installed", return_value=True)
+    def test_speaker_job_keeps_labels_and_hidden_timings_in_history_and_editor(self, installed):
+        self.panel.timestamps.set(False)
+        self.panel.speaker_control.invoke()
+        self.assertTrue(self.panel.start())
+        self.assertTrue(self.manager.specs[-1].diarize)
+        self.assertIsNone(self.manager.specs[-1].speaker_count)
+        self.assertTrue(self.panel.speaker_control.instate(["disabled"]))
+        self.manager.emit("progress", Progress("diarizing", "Labeling speakers…"))
+        self.poll()
+        self.assertIn("Labeling speakers", self.panel.status.get())
+        self.assertEqual(str(self.panel.progress.cget("mode")), "indeterminate")
+        text = "Speaker 1: Hello.\nSpeaker 2: Good morning!\n"
+        timings = ((100, 1200), (1210, 2600))
+        with patch.object(self.editor, "load_transcription", wraps=self.editor.load_transcription) as load:
+            result = self.finish(text, timings=timings)
+        load.assert_called_once_with(text, result.suggested_name, timings=timings)
+        self.assertEqual(self.editor.content(), text)
+        saved = self.ui.history_store.get_entry(self.ui.history_store.list_entries()[0].id)
+        self.assertEqual((saved.text, saved.timings), (text, timings))
+
+    @patch("vidrick_mac.transcription_panel.speakers_installed")
+    def test_windows_guard_blocks_button_and_direct_callback_with_complete_setup(self, installed):
         self.ui.windows_preview = True
-        self.panel.update_controls()
+        self.panel.speaker_control.invoke()
+        self.assertTrue(self.panel.diarize.get())
         self.assertEqual(str(self.panel.start_button.cget("state")), "disabled")
         self.assertIn("Windows UI preview", self.panel.readiness.get())
         self.panel.start_button.invoke()
         self.assertFalse(self.panel.start())
         self.assertEqual(self.manager.specs, [])
+        installed.assert_not_called()
 
     def test_running_locks_queue_and_settings_but_editor_can_edit_and_save(self):
         self.assertTrue(self.panel.start())

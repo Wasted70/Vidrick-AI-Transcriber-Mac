@@ -483,3 +483,26 @@ Verification:
 
 All changes stay in the separate Mac repository. No Windows production files,
 licensing, account services, hosted builds, or releases were changed.
+
+OPTIONAL SPEAKER DIARIZATION
+
+The Windows desktop test run with VIDRICK_TEST_TK=1 ran 450 tests.
+443 passed and 7 required POSIX permissions, links, FIFOs or process groups.
+Checks covered optional setup, integrity failures and repair, cancellation,
+input and output validation, long recordings, speaker and word timing,
+the Editor, History and draft recovery, and SRT and VTT exports.
+
+Additional development checks used synthetic speech and a standalone
+Windows build of sherpa-onnx 1.13.4 with the same int8 segmentation and
+ERes2Net models. The app's Windows preview remained non-transcribing.
+The engine handled silence, one voice, alternating pairs, and three voices
+repeated over nine turns in automatic and manual modes. In a 20-minute
+fixture, the second section reversed the order of the two voices and used
+different words. A clustering threshold of 0.96 merged the first pair.
+At 0.90 the two voices kept their labels across the long gap.
+
+The Apple Silicon archives and model files passed size, digest and selective
+extraction checks. The libraries have arm64 slices and matching loader paths.
+The ONNX Runtime 1.24.4 library targets macOS 14. Native setup, bundled worker
+launch, speech quality, performance and cancellation still need testing on
+Apple Silicon. The synthetic results do not establish real-world accuracy.

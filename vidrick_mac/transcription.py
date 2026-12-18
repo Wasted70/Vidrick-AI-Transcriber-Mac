@@ -20,7 +20,9 @@ import threading
 from typing import Callable
 import wave
 
+from . import diarization
 from .environment import app_data_root, is_bundled_mac, prepare_bundled_data_directory
+from .speaker_alignment import SpeakerTurn, label_segments
 from .transcript_io import MAX_TRANSCRIPT_BYTES
 
 
@@ -40,6 +42,11 @@ MEDIA_FORMATS = {
     ".aif": "aiff", ".aiff": "aiff",
 }
 _PROGRESS = re.compile(r"^whisper_print_progress_callback: progress =\s*(\d{1,3})%\s*$")
+_SPEAKER_PROGRESS = re.compile(r"^vidrick_speakers ([0-9]{1,3})%\s*$")
+_SPEAKER_STAGES = {
+    b"vidrick_speakers refining": "Refining speaker labels…",
+    b"vidrick_speakers matching": "Matching voices across the recording…",
+}
 
 
 class TranscriptionError(Exception):
@@ -67,6 +74,8 @@ class JobSpec:
     language: str = "auto"
     translate: bool = False
     timestamps: bool = True
+    diarize: bool = False
+    speaker_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -192,17 +201,18 @@ def _diagnostic(tail: bytes) -> str:
 
 def _run_process(command: list[str], directory: Path, log_name: str,
                  cancel: threading.Event, emit: Callable[[Progress], None], *,
-                 label: str, report_progress: bool = False) -> None:
+                 label: str, report_progress: bool = False, speaker_progress: bool = False) -> None:
     """Poll a disk-backed diagnostic stream; no pipes or reader threads remain.
 
-    whisper.cpp v1.9.5's CLI callback is the only source of percentages. Loading
-    and conversion stay indeterminate. A successful child still needs valid JSON.
+    Engine callbacks report percentages for their own stage. Loading and
+    conversion stay indeterminate. A successful child still needs valid JSON.
     """
     _check_cancelled(cancel)
     log_path = directory / log_name
     tail = b""
     pending = b""
     last_percent = -1
+    speaker_stage = "Analyzing speakers…"
     process = None
     try:
         with log_path.open("wb") as output, log_path.open("rb") as reader:
@@ -211,6 +221,10 @@ def _run_process(command: list[str], directory: Path, log_name: str,
             # Diagnostics for these jobs belong only in their temporary folder.
             environment.pop("FFREPORT", None)
             environment["AV_LOG_FORCE_NOCOLOR"] = "1"
+            if speaker_progress:
+                environment = {key: value for key, value in environment.items()
+                               if not key.startswith("DYLD_")}
+                environment["TMPDIR"] = str(directory)
             process = subprocess.Popen(
                 command, cwd=directory, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=output, shell=False,
@@ -227,16 +241,25 @@ def _run_process(command: list[str], directory: Path, log_name: str,
                     pending += chunk
                     lines = pending.split(b"\n")
                     pending = lines.pop()[-4096:]
-                    if report_progress:
+                    if report_progress or speaker_progress:
+                        pattern = _SPEAKER_PROGRESS if speaker_progress else _PROGRESS
                         for line in lines:
-                            match = _PROGRESS.fullmatch(line.decode("ascii", errors="replace"))
+                            if speaker_progress and line.rstrip() in _SPEAKER_STAGES:
+                                speaker_stage = _SPEAKER_STAGES[line.rstrip()]
+                                last_percent = -1
+                                emit(Progress("diarizing", speaker_stage))
+                                continue
+                            match = pattern.fullmatch(line.decode("ascii", errors="replace"))
                             if match:
                                 value = int(match.group(1))
                                 if 0 <= value <= 100:
                                     percent = min(value, 99)
                                     if percent > last_percent:
                                         last_percent = percent
-                                        emit(Progress("transcribing", "Transcribing recording…", percent))
+                                        if speaker_progress:
+                                            emit(Progress("diarizing", speaker_stage, percent))
+                                        else:
+                                            emit(Progress("transcribing", "Transcribing recording…", percent))
                 elif process.poll() is not None:
                     break
                 # Catch up on an existing chunk before sleeping, without leaving
@@ -271,7 +294,7 @@ def _milliseconds(value: int) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02}.{millis:03}"
 
 
-def _read_result(path: Path, spec: JobSpec) -> TranscriptResult:
+def _read_result(path: Path, spec: JobSpec, turns: list[SpeakerTurn] | None = None) -> TranscriptResult:
     try:
         if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
             raise TranscriptionError("The engine did not create a regular transcript result.")
@@ -290,10 +313,7 @@ def _read_result(path: Path, spec: JobSpec) -> TranscriptResult:
     segments = result["transcription"]
     if len(segments) > MAX_SEGMENTS:
         raise TranscriptionError("The engine result contains too many transcript segments.")
-    lines = []
-    timings = []
-    size = 0
-    count = 0
+    validated = []
     for segment in segments:
         if not isinstance(segment, dict) or not isinstance(segment.get("text"), str):
             raise TranscriptionError("The engine returned an invalid transcript segment.")
@@ -309,6 +329,21 @@ def _read_result(path: Path, spec: JobSpec) -> TranscriptResult:
             raise TranscriptionError("The engine returned invalid segment timing.")
         if not text:
             continue
+        tokens = segment.get("tokens") if spec.diarize and not spec.translate else None
+        validated.append((start, end, text, tokens))
+    if spec.diarize:
+        if turns is None:
+            raise TranscriptionError("The speaker engine did not return a result.")
+        cues = label_segments(validated, turns)
+    else:
+        cues = ((a, b, text) for a, b, text, _ in validated)
+    lines = []
+    timings = []
+    size = 0
+    count = 0
+    for start, end, text in cues:
+        if count >= MAX_SEGMENTS:
+            raise TranscriptionError("The result contains too many transcript segments.")
         # Hidden timestamps still need one Editor line per timed segment for
         # subtitle export. Visible timestamp markers delimit multiline cues.
         if spec.timestamps:
@@ -340,6 +375,12 @@ def run_transcription(spec: JobSpec, cancel_event: threading.Event,
     emit(Progress("validating", "Checking recording and local engine…"))
     if spec.language not in LANGUAGES:
         raise TranscriptionError("Choose one of the supported languages or Auto-detect.")
+    if spec.diarize:
+        if (spec.speaker_count is not None
+                and (type(spec.speaker_count) is not int or not 2 <= spec.speaker_count <= 5)):
+            raise TranscriptionError("Choose Automatic or a speaker count between 2 and 5.")
+        if not diarization.speakers_installed():
+            raise TranscriptionError(diarization.SETUP_MESSAGE)
     recording = _regular_path(spec.recording, "recording")
     if recording.suffix.lower() not in MEDIA_FORMATS:
         raise TranscriptionError("This recording format is not supported. Choose WAV, MP3, M4A, "
@@ -368,18 +409,45 @@ def run_transcription(spec: JobSpec, cancel_event: threading.Event,
                 _run_process(command, directory, "conversion.log", cancel_event, emit, label="Audio conversion")
                 if not _pcm_wav(audio):
                     raise TranscriptionError("Audio conversion did not produce a usable recording.")
+            elif spec.diarize:
+                # Both engines must see the same bytes even if the original
+                # changes while the job runs. Limit copying to PCM frames.
+                emit(Progress("preparing", "Preparing audio for speaker analysis…"))
+                audio = directory / "recording.wav"
+                try:
+                    with wave.open(str(recording), "rb") as source, wave.open(str(audio), "wb") as target:
+                        target.setparams(source.getparams())
+                        while chunk := source.readframes(256 * 1024):
+                            _check_cancelled(cancel_event)
+                            target.writeframesraw(chunk)
+                        if target.getnframes() != source.getnframes():
+                            raise TranscriptionError("The recording ended before all audio could be read.")
+                except (wave.Error, EOFError) as error:
+                    raise TranscriptionError("Could not prepare this WAV for speaker analysis.") from error
+            turns = None
+            if spec.diarize:
+                _check_cancelled(cancel_event)
+                emit(Progress("diarizing", "Analyzing speakers…"))
+                mode = str(spec.speaker_count) if spec.speaker_count else "auto"
+                _run_process(diarization.worker_command(mode), directory, "speakers.log",
+                             cancel_event, emit, label="Speaker analysis", speaker_progress=True)
+                _check_cancelled(cancel_event)
+                try:
+                    turns = diarization.read_turns(directory)
+                except ValueError as error:
+                    raise TranscriptionError(str(error)) from error
             _check_cancelled(cancel_event)
             emit(Progress("loading", "Loading local model and preparing transcription…"))
             output_base = directory / "transcript"
             command = [str(engine), "-m", str(model), "-f", str(audio), "-l", spec.language,
-                       "-oj", "-of", str(output_base), "-pp", "-ng"]
+                       "-ojf" if turns and not spec.translate else "-oj", "-of", str(output_base), "-pp", "-ng"]
             if spec.translate:
                 command.append("-tr")
             _run_process(command, directory, "engine.log", cancel_event, emit,
                          label="Transcription", report_progress=True)
             _check_cancelled(cancel_event)
             emit(Progress("finishing", "Preparing finished transcript…"))
-            result = _read_result(output_base.with_suffix(".json"), spec)
+            result = _read_result(output_base.with_suffix(".json"), spec, turns)
             _check_cancelled(cancel_event)
         # Cleanup is part of completing the job. A final cancellation wins.
         _check_cancelled(cancel_event)

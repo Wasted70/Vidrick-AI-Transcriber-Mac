@@ -2,18 +2,20 @@
 
 from contextlib import nullcontext
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from vidrick_mac import setup_service as service
+from vidrick_mac import diarization as speakers, setup_service as service
 from vidrick_mac.setup_io import load_selection, save_selection
 
 
@@ -179,6 +181,83 @@ class SetupServiceTests(unittest.TestCase):
         self.assertEqual(download.call_args.args[0], service.MODELS["small"].artifact)
         self.assertFalse((self.root / "selection.json").exists())
         self.assert_clean()
+
+    def synthetic_speakers(self):
+        self.native()
+        patch("platform.mac_ver", return_value=("14.0", (), "arm64")).start()
+        self.install_receipt()
+        payloads = {name: b"fixture-" + name.encode() for name in speakers.FILES}
+        pins = {name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in payloads.items()}
+        patch.object(speakers, "FILES", pins).start()
+        patch.object(speakers, "setup_data_root", return_value=self.root).start()
+
+        def download(artifact, destination, cancel, emit, *, root):
+            if artifact == speakers.EMBEDDING_MODEL:
+                destination.write_bytes(payloads[speakers.EMBEDDING])
+                return destination
+            if artifact == speakers.ENGINE_ARCHIVE:
+                prefix, names = speakers.ENGINE + "/lib", [speakers.API_LIBRARY, speakers.RUNTIME_LIBRARY]
+            elif artifact == speakers.SEGMENT_ARCHIVE:
+                prefix, names = speakers.SEGMENTATION, [speakers.SEGMENT_MODEL, "LICENSE"]
+            else:
+                return self.fake_download(artifact, destination, cancel, emit, root=root)
+            with tarfile.open(destination, "w:bz2") as archive:
+                for name in names + ["unused.py"]:
+                    data = payloads.get(name, b"unused")
+                    member = tarfile.TarInfo(prefix + "/" + name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+            return destination
+
+        patch.object(service, "download_artifact", side_effect=download).start()
+        return patch.object(service, "_run_process").start()
+
+    def test_speaker_setup_stages_only_verified_files_smoke_tests_and_repairs(self):
+        runner = self.synthetic_speakers()
+        self.assertFalse(speakers.speakers_installed())
+        result = service.run_setup("base", self.cancel, self.events.append, diarize=True, root=self.root)
+        self.assertEqual(set(result), {"model", "model_id", "converter", "engine"})
+        self.assertTrue(speakers.speakers_installed())
+        runner.assert_called_once()
+        self.assertEqual(runner.call_args.args[0], speakers.worker_command("check"))
+        folder = speakers.speaker_folder(self.root)
+        self.assertEqual({p.name for p in folder.iterdir()}, set(speakers.FILES))
+        self.assert_clean()
+        runner.reset_mock()
+        service.run_setup("tiny", self.cancel, self.events.append, diarize=True, root=self.root)
+        runner.assert_not_called()
+        # A same-size mutation must fail full verification before library loading.
+        runtime = folder / speakers.RUNTIME_LIBRARY
+        runtime.write_bytes(b"!" * runtime.stat().st_size)
+        with self.assertRaises(service.SetupError):
+            speakers.check_files(folder, verify=True)
+        service.run_setup("base", self.cancel, self.events.append, diarize=True, root=self.root)
+        speakers.check_files(folder, verify=True)
+        runner.assert_called_once()
+        self.assert_clean()
+
+    def test_speaker_setup_cancel_or_failed_probe_preserves_previous_selection(self):
+        runner = self.synthetic_speakers()
+        previous = {"model_id": "tiny", "model": str(self.root / "prior.bin")}
+        save_selection(previous, self.root)
+        for error in (service.SetupError("bad library"), service.SetupCancelled("cancelled")):
+            runner.side_effect = error
+            with self.assertRaises(type(error)):
+                service.run_setup("base", self.cancel, self.events.append, root=self.root, diarize=True)
+            self.assertEqual(load_selection(self.root), previous)
+            self.assertFalse(speakers.speakers_installed())
+            self.assert_clean()
+
+    def test_speaker_setup_system_guard_before_file_or_network_access(self):
+        self.native()
+        for system, version in (("Windows", "15.5"), ("Darwin", "13.6"), ("Darwin", "")):
+            with patch("platform.system", return_value=system), \
+                    patch("platform.mac_ver", return_value=(version, (), "")), \
+                    patch.object(service, "_mkdir") as storage, patch.object(service, "download_artifact") as download:
+                with self.assertRaises(service.SetupError):
+                    service.run_setup("base", self.cancel, self.events.append, root=self.root, diarize=True)
+                storage.assert_not_called()
+                download.assert_not_called()
 
     def test_success_returns_paths_without_changing_previous_selection(self):
         self.native()

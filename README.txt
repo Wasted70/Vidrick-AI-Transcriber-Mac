@@ -28,6 +28,8 @@ WHAT WORKS AT THIS STAGE
 - One-recording local transcription on native arm64 macOS using an existing
   whisper.cpp engine/model, with genuine engine progress, cancellation, and
   a finished transcript that opens as an unsaved document in the Editor.
+- Optional on-device speaker diarization on Apple Silicon with macOS 14+.
+  Label recurring voices automatically or choose a count from 2 to 5.
 - In-app engine/model setup: choose a model, download verified components,
   build local tools, and retain setup across launches. Cancellation and retry
   preserve the previous configuration. Native installation is not yet verified.
@@ -341,8 +343,8 @@ Editor remains usable. The engine is invoked with GPU use disabled (-ng).
 There are no simulated transcripts or timer-based percentages in the app.
 
 Preparation and model loading show indeterminate progress. Percentages come
-from whisper-cli callbacks during inference; 100% requires successful output
-validation and cleanup. Cancel stops the local process and clears temporary
+from the current engine's callbacks. Final completion requires successful
+output validation and cleanup. Cancel stops the local process and clears temporary
 files before another job can start. Closing during a run offers cancellation
 and waits without freezing the UI. Errors remain available under Details.
 
@@ -364,8 +366,40 @@ If a process cannot be confirmed stopped, its job files are kept and Details
 explains where they are. Cleanup failures keep the window open with an error.
 An OS/app crash may also leave temporary files; draft recovery does not resume
 interrupted transcription or clean up interrupted engine jobs.
-There is no batch processing, playback, speaker separation,
-or Word export yet. Never commit recordings, models, or local preferences.
+There is no batch processing, playback, separate audio track export, or Word
+export yet. Never commit recordings, models, or local preferences.
+
+LABEL SPEAKERS
+On an Apple Silicon Mac with macOS 14 or later, choose Transcribe >
+Engine & Models > Easy setup. Check Label speakers and choose Set Up on
+This Mac. The first speaker setup adds about 78 MB. Setup checks the
+downloads and tests both models with generated audio before using them.
+No speaker account or access token is needed.
+
+Label speakers is off by default. Enable it in Transcribe after each launch
+and leave Count on Automatic, or choose 2, 3, 4, or 5 if you know the count.
+Select a recording and choose Transcribe selected file. The progress bar
+shows speaker analysis first, then transcription.
+The numbers follow the order voices first appear within each recording.
+
+  [00:00:02.000 --> 00:00:03.250] Speaker 1: Ready?
+  [00:00:03.300 --> 00:00:04.600] Speaker 2: Let's begin.
+
+Review the labels before sharing. To rename a speaker, use Find and Replace
+in Editor with the full label including the colon, such as "Speaker 1:".
+The labels are editable text in History copies, drafts, TXT, SRT, and VTT.
+History keeps the original result. Voice comparison data stays in memory
+for that job. There is no enrollment or recognition across recordings.
+
+The engine compares voices even in a single audio channel. For recordings
+of 20 minutes or more, it analyzes overlapping windows, keeps each section
+once and compares clean speech samples across windows. The requested count
+is a guide. Very short clips, overlapping voices, noise, and limited speech
+can lead to missed or extra speakers. Ties and gaps in the speaker evidence
+can appear as "Unknown speaker". Longer segments can split at changes of
+speaker when Whisper provides matching, timed words. Otherwise, including
+for translations, the best-supported voice labels the entire segment.
+This preview allows up to 64 distinct labels and 100,000 turns per job.
 
 IN-APP ENGINE AND MODEL SETUP
 Easy setup has three multilingual choices:
@@ -396,6 +430,14 @@ Downloads use pinned versions, exact sizes, and SHA-256 verification:
 - GGML models from ggerganov/whisper.cpp at immutable Hugging Face revision
   5359861c739e955e79d9a303bcbc70fb988958b1.
   https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1
+- Optional speaker engine from sherpa-onnx v1.13.4, using its macOS arm64
+  ONNX Runtime 1.24.4 build. The C API runs on the CPU in a separate process.
+  Model downloads use the project's pyannote segmentation 3.0 int8 conversion
+  and 3D-Speaker ERes2Net Base 16 kHz voice embedding model.
+  https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.4
+  https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models
+  https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+  https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/models.html
 
 The progress bar measures the current file download/check. Compilation uses
 indeterminate progress and names the current stage. Cancel waits for active
@@ -405,7 +447,8 @@ under Details. Close also waits for setup cleanup before checking Editor edits.
 
 Managed files live under this project's ignored local-setup/ directory:
 downloads/ holds verified retry files, tools/ holds versioned executables and
-licenses, models/ holds models, work/ holds temporary builds, and selection.json
+licenses and optional speaker files, models/ holds Whisper models,
+work/ holds temporary builds, and selection.json
 stores chosen paths. Verified downloads/tools can remain after cancellation;
 partial downloads and normal build scratch space are removed. A process-stop
 or cleanup failure can retain scratch files and reports the next step.

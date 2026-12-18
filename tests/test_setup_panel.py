@@ -10,10 +10,21 @@ from unittest.mock import MagicMock, patch
 
 from vidrick_mac.preview import PreviewUI
 from vidrick_mac.setup_io import SetupError
-from vidrick_mac.setup_panel import SetupPanel
+from vidrick_mac.setup_panel import SetupPanel, _ModelSetup, _setup_task
 from vidrick_mac.setup_service import MODELS
 from vidrick_mac.transcription import Progress, TranscriptionCancelled
 from vidrick_mac.transcription_job import JobEvent, JobManager
+
+
+class SetupTaskTests(unittest.TestCase):
+    @patch("vidrick_mac.setup_panel.run_setup")
+    def test_extra_download_requires_an_explicit_speaker_request(self, run_setup):
+        cancel, emit = threading.Event(), MagicMock()
+        _setup_task(_ModelSetup("base", False), cancel, emit)
+        run_setup.assert_called_once_with("base", cancel, emit)
+        run_setup.reset_mock()
+        _setup_task(_ModelSetup("small", True), cancel, emit)
+        run_setup.assert_called_once_with("small", cancel, emit, diarize=True)
 
 
 class FakeSetupManager:
@@ -139,13 +150,16 @@ class SetupPanelTkTests(unittest.TestCase):
         except self.tk.TclError:
             pass
 
-    def test_windows_startup_and_setup_actions_never_load_save_or_install(self):
+    @patch("vidrick_mac.transcription_panel.speakers_installed")
+    def test_windows_startup_and_setup_actions_never_load_save_or_install(self, installed):
         self.load_selection.assert_not_called()
+        self.pipeline.speaker_control.invoke()
         self.setup.open()
         self.setup.window.attributes("-alpha", 0)
         self.root.update()
         self.assertIn("Windows", self.setup.status.get())
-        for button in (self.setup.install_button, self.setup.apple_button, self.setup.apply_button):
+        for button in (self.setup.install_button, self.setup.apple_button, self.setup.apply_button,
+                       self.setup.speaker_control):
             self.assertEqual(str(button.cget("state")), "disabled")
             button.invoke()
         self.assertFalse(self.setup.start())
@@ -153,6 +167,7 @@ class SetupPanelTkTests(unittest.TestCase):
         self.assertFalse(self.setup.use_existing())
         self.setup.choose_existing("model")
         self.assertEqual(self.manager.requests, [])
+        installed.assert_not_called()
         self.save_selection.assert_not_called()
         self.dialogs.askopenfilename.assert_not_called()
 
@@ -183,6 +198,42 @@ class SetupPanelTkTests(unittest.TestCase):
         self.assertEqual(self.setup.model_id, "tiny")
         self.assertIn("78 MB", self.setup.download_note.get())
         self.assertEqual(self.manager.requests, [])
+
+    @patch("vidrick_mac.transcription_panel.speakers_installed", return_value=False)
+    def test_speaker_choice_is_shared_and_setup_unblocks_start_only_after_install(self, installed):
+        self.open_native()
+        self.setup.apply_selection(self.selection())
+        recording = str(self.folder / "synthetic.wav")
+        self.ui.state.add_files([recording])
+        self.ui.refresh_files(selected_paths=[recording])
+        self.assertFalse(self.pipeline.diarize.get())
+        installed.assert_not_called()
+        self.assertIn("78 MB", self.setup.speaker_control.cget("text"))
+        self.assertIn("macOS 14+", self.setup.speaker_control.cget("text"))
+        self.pipeline.speaker_control.invoke()
+        self.assertTrue(self.setup.speaker_control.instate(["selected"]))
+        self.assertIn("Set Up on This Mac", self.pipeline.readiness.get())
+        self.assertFalse(self.pipeline.start())
+        self.assertEqual(self.manager.requests, [])
+        self.setup.speaker_control.invoke()
+        self.assertFalse(self.pipeline.speaker_control.instate(["selected"]))
+        self.assertEqual(str(self.pipeline.start_button.cget("state")), "normal")
+        self.setup.speaker_control.invoke()
+        self.assertTrue(self.setup.start())
+        self.assertEqual(self.manager.requests, [_ModelSetup("base", True)])
+        for control in (self.setup.speaker_control, self.pipeline.speaker_control, self.pipeline.speaker_count_control):
+            self.assertTrue(control.instate(["disabled"]))
+        installed.return_value = True
+        completed = self.selection("completed")
+        self.manager.emit("completed", completed)
+        self.poll()
+        self.save_selection.assert_called_once_with(completed)
+        self.assertIn("Speaker labels are ready", self.setup.detail.get())
+        self.assertEqual(str(self.pipeline.start_button.cget("state")), "normal")
+        self.assertEqual(str(self.pipeline.speaker_count_control.cget("state")), "readonly")
+        self.assertTrue(self.pipeline.start())
+        self.assertTrue(self.transcription_manager.requests[-1].diarize)
+        self.assertTrue(self.setup.speaker_control.instate(["disabled"]))
 
     def test_setup_controls_fit_small_window_on_both_tabs(self):
         self.open_native()
@@ -217,6 +268,7 @@ class SetupPanelTkTests(unittest.TestCase):
         completed["model_id"] = "small"
         self.setup.apply_selection(previous)
         self.assertTrue(self.setup.start())
+        self.assertEqual(self.manager.requests, [_ModelSetup("base", False)])
         self.save_selection.assert_not_called()
         self.assertEqual(self.current_selection(), previous)
         self.manager.emit("progress", Progress("download", "Downloading selected model", 37))

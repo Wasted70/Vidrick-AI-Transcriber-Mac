@@ -11,16 +11,26 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+import uuid
 import wave
 
 from vidrick_mac import transcription as pipeline
+from vidrick_mac.history_store import HistoryStore
+from vidrick_mac.speaker_alignment import SpeakerTurn
+from vidrick_mac.subtitle_io import cues_for_text, render_subtitles
 
 
 PROJECT = Path(__file__).resolve().parents[1]
 SYNTHETIC_ENGINE = r'''
 import json, pathlib, sys, time, wave
 args = sys.argv[1:]
-if '-protocol_whitelist' in args:
+if args[-1] in ('auto', '2', '3', '4', '5'):
+    with wave.open('recording.wav', 'rb') as data:
+        assert data.getnchannels() == 1 and data.getframerate() == 16000
+    for value in (20, 10, 55, 100, 101):
+        print('vidrick_speakers %d%%' % value, file=sys.stderr, flush=True)
+    pathlib.Path('speakers.json').write_text('[[0,1250,7],[1250,3000,0]]')
+elif '-protocol_whitelist' in args:
     with wave.open(args[-1], 'wb') as audio:
         audio.setnchannels(1)
         audio.setsampwidth(2)
@@ -119,6 +129,75 @@ class TranscriptionTests(unittest.TestCase):
         with self.assertRaisesRegex(pipeline.TranscriptionError, "needs conversion"):
             pipeline.run_transcription(self.spec, self.cancel, self.events.append)
         self.assertFalse(self.runtime.exists())
+
+    def test_speaker_mode_runs_isolated_stage_before_whisper_and_cleans_both(self):
+        self.native_guard()
+        self.write_wav(self.recording, frames=48000)
+        original = self.recording.read_bytes()
+        calls = self.synthetic_runner()
+        with patch.object(pipeline.diarization, "speakers_installed", return_value=True):
+            spec = replace(self.spec, diarize=True, timestamps=False)
+            result = pipeline.run_transcription(spec, self.cancel, self.events.append)
+        self.assertEqual(result.text, "Speaker 1: Hello, world!\nSpeaker 2: A second sentence.\n")
+        self.assertEqual(result.timings, ((0, 1250), (1250, 3000)))
+        self.assertEqual(calls[0], pipeline.diarization.worker_command("auto"))
+        self.assertNotIn(str(self.recording), calls[0])
+        self.assertIn("-ojf", calls[1])
+        self.assertEqual([e.percent for e in self.events if e.stage == "diarizing"], [None, 20, 55, 99])
+        self.assertEqual(self.events[-1].percent, 100)
+        self.assertEqual(self.recording.read_bytes(), original)
+        self.assert_clean()
+
+    def test_manual_count_converts_once_and_translation_uses_segment_times(self):
+        self.native_guard()
+        self.write_wav(self.recording, channels=2)
+        calls = self.synthetic_runner()
+        spec = replace(self.spec, converter=sys.executable, diarize=True, speaker_count=3, translate=True)
+        with patch.object(pipeline.diarization, "speakers_installed", return_value=True):
+            result = pipeline.run_transcription(spec, self.cancel, self.events.append)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1], pipeline.diarization.worker_command("3"))
+        self.assertEqual(calls[0][-1], calls[2][calls[2].index("-f") + 1])
+        self.assertIn("-oj", calls[2])
+        self.assertIn("-tr", calls[2])
+        self.assertIn("] Speaker 1: Hello, world!", result.text)
+        self.assert_clean()
+
+    def test_speakers_require_setup_and_supported_count_before_audio_access(self):
+        self.native_guard()
+        with patch.object(pipeline.diarization, "speakers_installed", return_value=False), \
+                patch.object(pipeline, "_regular_path") as read:
+            for count in (True, "2", 1, 6, 3.0, -1):
+                with self.assertRaisesRegex(pipeline.TranscriptionError, "count"):
+                    pipeline.run_transcription(replace(self.spec, diarize=True, speaker_count=count),
+                                               self.cancel, self.events.append)
+            with self.assertRaisesRegex(pipeline.TranscriptionError, "Set Up"):
+                pipeline.run_transcription(replace(self.spec, diarize=True), self.cancel, self.events.append)
+        read.assert_not_called()
+        self.assertFalse(self.runtime.exists())
+
+    def test_cancel_during_speaker_analysis_never_starts_whisper(self):
+        self.native_guard()
+        calls = self.synthetic_runner()
+
+        def emit(event):
+            if event.stage == "diarizing" and event.percent is not None:
+                self.cancel.set()
+
+        with patch.object(pipeline.diarization, "speakers_installed", return_value=True), \
+                self.assertRaises(pipeline.TranscriptionCancelled):
+            pipeline.run_transcription(replace(self.spec, diarize=True), self.cancel, emit)
+        self.assertEqual(len(calls), 1)
+        self.assert_clean()
+
+    def test_missing_speaker_output_prevents_unlabeled_success(self):
+        self.native_guard()
+        with patch.object(pipeline.diarization, "speakers_installed", return_value=True), \
+                patch.object(pipeline, "_run_process") as runner, \
+                self.assertRaisesRegex(pipeline.TranscriptionError, "speaker engine"):
+            pipeline.run_transcription(replace(self.spec, diarize=True), self.cancel, self.events.append)
+        self.assertEqual(runner.call_count, 1)
+        self.assert_clean()
 
     def test_conversion_forces_media_format_and_local_protocols(self):
         self.native_guard()
@@ -309,6 +388,49 @@ class TranscriptionTests(unittest.TestCase):
         result = pipeline._read_result(self.result_file({"transcription": []}), self.spec)
         self.assertEqual((result.text, result.segment_count), ("", 0))
         self.assertEqual(result.timings, ())
+
+    def test_speaker_changes_split_whole_words_and_survive_history_recovery_and_exports(self):
+        path = self.result_file({"transcription": [{
+            "offsets": {"from": 0, "to": 3000}, "text": " Café? Yes! Thanks.",
+            "tokens": [{"text": "[_BEG_]"}] + [
+                {"text": text, "offsets": {"from": a, "to": b}}
+                for a, b, text in ((100, 400, " Caf"), (400, 750, "é"), (750, 750, "?"),
+                                   (1100, 1700, " Yes"), (1700, 1800, "!"),
+                                   (2000, 2900, " Thanks."))] + [{"text": "[_TT_150]"}],
+        }]})
+        turns = [SpeakerTurn(0, 1000, 9), SpeakerTurn(1000, 1900, 1), SpeakerTurn(1900, 3000, 9)]
+        store = HistoryStore(self.directory / "history")
+        self.addCleanup(store.close)
+        for stamps in (True, False):
+            result = pipeline._read_result(path, replace(self.spec, diarize=True, timestamps=stamps), turns)
+            self.assertEqual(result.timings, ((100, 750), (1100, 1800), (2000, 2900)))
+            self.assertEqual(result.segment_count, 3)
+            self.assertEqual(result.text.count("Speaker 1:"), 2)
+            original = store.add_result(result.text, result.suggested_name, timings=result.timings)
+            loaded = store.get_entry(original.id)
+            edited = loaded.text.replace("Speaker 1:", "Ana:")
+            draft = store.save_draft(uuid.uuid4().hex, edited, "Draft", timings=loaded.timings)
+            recovered = store.get_draft(draft.id)
+            cues = cues_for_text(recovered.text, recovered.timings)
+            for fmt in ("srt", "vtt"):
+                rendered = render_subtitles(cues, fmt)
+                self.assertIn("Ana: Café?", rendered)
+                self.assertIn("Speaker 2: Yes!", rendered)
+                self.assertIn("Ana: Thanks.", rendered)
+                self.assertIn("00:00:01,100" if fmt == "srt" else "00:00:01.100", rendered)
+
+    def test_incomplete_tokens_keep_original_text_and_missing_or_tied_voices_are_unknown(self):
+        segment = {"offsets": {"from": 0, "to": 1000}, "text": "Keep all words.",
+                   "tokens": [{"text": "Keep", "offsets": {"from": 20, "to": 90}}, {"text": " some"}]}
+        path = self.result_file({"transcription": [segment]})
+        spec = replace(self.spec, timestamps=False, diarize=True)
+        for turns in ([], [SpeakerTurn(0, 500, 1), SpeakerTurn(500, 1000, 2)]):
+            result = pipeline._read_result(path, spec, turns)
+            self.assertEqual(result.text, "Unknown speaker: Keep all words.\n")
+            self.assertEqual(result.timings, ((0, 1000),))
+        self.assertEqual(pipeline._read_result(path, spec, [SpeakerTurn(0, 990, 0)]).text,
+                         "Speaker 1: Keep all words.\n")
+        self.assertEqual(pipeline._read_result(self.result_file({"transcription": []}), spec, []).text, "")
 
     def test_multiline_cues_keep_offsets_with_visible_and_hidden_timestamps(self):
         path = self.result_file({"transcription": [

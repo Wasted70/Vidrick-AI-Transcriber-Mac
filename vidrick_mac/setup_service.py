@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Callable
 
+from . import diarization as speakers
 from .environment import app_data_root, is_bundled_mac, prepare_bundled_data_directory
 from .setup_io import (
     Artifact, SetupCancelled, SetupCleanupError, SetupError, SetupProgress,
@@ -379,13 +380,66 @@ def _build_tools(root: Path, work: Path, cancel: threading.Event,
     return {"engine": str(destination / "bin/whisper-cli"), "converter": str(destination / "bin/ffmpeg")}
 
 
+def _install_speakers(root: Path, work: Path, cancel: threading.Event,
+                      emit: Callable[[SetupProgress], None]) -> None:
+    """Stage and smoke-test the pinned arm64 libraries with the actual models."""
+    destination = speakers.speaker_folder(root)
+    emit(SetupProgress("checking", "Checking local speaker models…"))
+    try:
+        speakers.check_files(destination, verify=True)
+        return
+    except (FileNotFoundError, SetupError):
+        pass
+
+    cache = _mkdir(root / "downloads", root)
+    staging = _mkdir(work / "speakers", root)
+    # The C library resolves its sibling ONNX runtime via @loader_path.
+    for archive, prefix, names in (
+        (speakers.ENGINE_ARCHIVE, speakers.ENGINE + "/lib",
+         (speakers.API_LIBRARY, speakers.RUNTIME_LIBRARY)),
+        (speakers.SEGMENT_ARCHIVE, speakers.SEGMENTATION, (speakers.SEGMENT_MODEL, "LICENSE")),
+    ):
+        source = download_artifact(archive, cache / archive.name, cancel, emit, root=root)
+        members = {f"{prefix}/{name}" for name in names}
+        extracted = work / archive.name.removesuffix(".tar.bz2")
+        emit(SetupProgress("preparing", "Preparing speaker analysis…"))
+        safe_extract_tar(source, extracted, cancel, root=root, include=members.__contains__,
+                         max_bytes=48 * 1024 * 1024)
+        for name in names:
+            _check_cancelled(cancel)
+            _safe_path(extracted / prefix / name, root).rename(staging / name)
+    model = speakers.EMBEDDING_MODEL
+    source = download_artifact(model, cache / model.name, cancel, emit, root=root)
+    shutil.copyfile(source, staging / model.name)
+    _check_cancelled(cancel)
+    speakers.check_files(staging, verify=True)
+    emit(SetupProgress("checking", "Testing both speaker models with generated audio…"))
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("DYLD_")}
+    environment["TMPDIR"] = str(work)
+    _run_process(speakers.worker_command("check"), work, cancel,
+                 label="Checking speaker analysis", timeout=120, environment=environment)
+    _check_cancelled(cancel)
+    _mkdir(destination.parent, root)
+    if not destination.exists():
+        staging.rename(destination)
+    else:
+        # Repair only known files of this exact version. Each replacement is
+        # atomic and byte-identical to any healthy copy a running job may use.
+        targets = [_safe_path(destination / name, root) for name in speakers.FILES]
+        for target in targets:
+            os.replace(staging / target.name, target)
+
+
 def run_setup(model_id: str, cancel: threading.Event,
-              emit: Callable[[SetupProgress], None], *, root: Path | None = None) -> dict:
+              emit: Callable[[SetupProgress], None], *, root: Path | None = None,
+              diarize: bool = False) -> dict:
     """Return verified local paths; the UI commits them after accepting success."""
     _native_guard()
     _check_cancelled(cancel)
     if model_id not in MODELS:
         raise SetupError("Choose one of the available transcription models.")
+    if diarize:
+        speakers.check_system()
     root = setup_data_root() if root is None else Path(root)
     root = _safe_path(root, root)
     work = None
@@ -396,6 +450,8 @@ def run_setup(model_id: str, cancel: threading.Event,
             emit(SetupProgress("checking", "Checking this Mac…"))
             tools = _receipt_tools(root, cancel)
             required = MODELS[model_id].artifact.size + (3 * 1024**3 if tools is None else 128 * 1024**2)
+            if diarize:
+                required += 180 * 1024**2  # Download cache plus the staged engine and models.
             if shutil.disk_usage(root).free < required:
                 raise SetupError("There is not enough free space for setup. Free at least 4 GB, then retry Setup.")
             work_parent = _mkdir(root / "work", root)
@@ -409,6 +465,9 @@ def run_setup(model_id: str, cancel: threading.Event,
             model_path = _mkdir(root / "models", root) / artifact.name
             download_artifact(artifact, model_path, cancel, emit, root=root)
             _check_cancelled(cancel)
+            if diarize:
+                _install_speakers(root, work, cancel, emit)
+                _check_cancelled(cancel)
             # Cleanup must succeed before changing the user's previous selection.
             try:
                 shutil.rmtree(_safe_path(work, root))

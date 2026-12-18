@@ -1,5 +1,6 @@
 """In-app setup, with explicit downloads and a responsive native tool installer."""
 
+from dataclasses import dataclass
 from pathlib import Path
 import platform
 import subprocess
@@ -30,10 +31,19 @@ def _request_apple_tools(cancel, emit):
     return {"apple_tools_requested": True}
 
 
+@dataclass(frozen=True)
+class _ModelSetup:
+    model_id: str
+    diarize: bool
+
+
 def _setup_task(request, cancel, emit):
     try:
-        return (_request_apple_tools(cancel, emit) if request == "apple_tools"
-                else run_setup(request, cancel, emit))
+        if request == "apple_tools":
+            return _request_apple_tools(cancel, emit)
+        if request.diarize:
+            return run_setup(request.model_id, cancel, emit, diarize=True)
+        return run_setup(request.model_id, cancel, emit)
     except SetupCleanupError as error:
         raise TranscriptionCleanupError(str(error)) from error
     except SetupCancelled as error:
@@ -158,19 +168,25 @@ class SetupPanel:
         self.controls.append((selector, "readonly"))
         note = self.ui.note(parent, "", size=9)
         note.configure(textvariable=self.download_note)
-        note.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        note.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        self.speaker_control = self.ttk.Checkbutton(
+            parent, text="Label speakers (macOS 14+ · about 78 MB extra on first setup)",
+            variable=self.pipeline.diarize, command=self.pipeline.update_controls,
+            style="Preview.TCheckbutton")
+        self.speaker_control.grid(row=3, column=0, sticky="w", pady=(0, 8))
+        self.controls.append((self.speaker_control, "normal"))
         self.install_button = self.ui.button(parent, "Set Up on This Mac", self.start, primary=True)
-        self.install_button.grid(row=3, column=0, sticky="w", pady=(0, 10))
+        self.install_button.grid(row=4, column=0, sticky="w", pady=(0, 8))
         self.controls.append((self.install_button, "normal"))
         self.ui.note(parent, "Downloads come from GitHub, Hugging Face, and FFmpeg. "
-                     "Tools are built locally; your recordings stay on your Mac. "
-                     "Setup may take several minutes and needs free disk space.", size=9).grid(
-                         row=4, column=0, sticky="ew", pady=(0, 10))
+                     "Setup builds tools locally and may take several minutes. "
+                     "Your recordings stay on your Mac.", size=9).grid(
+                         row=5, column=0, sticky="ew", pady=(0, 8))
         self.apple_button = self.ui.button(parent, "Install Apple tools…", self.install_apple_tools)
-        self.apple_button.grid(row=5, column=0, sticky="w")
+        self.apple_button.grid(row=6, column=0, sticky="w")
         self.controls.append((self.apple_button, "normal"))
-        self.ui.note(parent, "Use this if setup reports missing Apple developer tools. "
-                     "Finish Apple's installer, then run setup again.", size=9).grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        self.ui.note(parent, "If setup reports missing tools, finish Apple's installer and retry setup.",
+                     size=9).grid(row=7, column=0, sticky="ew", pady=(6, 0))
 
     def _build_existing(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -219,7 +235,7 @@ class SetupPanel:
             self.detail.set("Setup downloads, installs, and saved settings are available on Apple Silicon Macs only.")
 
     def start(self):
-        return self._start(self.model_id)
+        return self._start(_ModelSetup(self.model_id, self.pipeline.diarize.get()))
 
     def install_apple_tools(self):
         return self._start("apple_tools")
@@ -299,7 +315,9 @@ class SetupPanel:
                         else:
                             self.apply_selection(event.payload)
                             self.status.set("Setup complete")
-                            self.detail.set("Engine, model, and media support are ready. Your choices are saved on this Mac.")
+                            self.detail.set("Speaker labels are ready. Your setup is saved on this Mac."
+                                            if self.operation.diarize else
+                                            "Engine, model, and media support are ready. Your choices are saved on this Mac.")
                             self._set_progress(100)
                 elif event.kind == "cancelled":
                     self.status.set("Setup cancelled")
